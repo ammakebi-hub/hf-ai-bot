@@ -1,101 +1,101 @@
-const WS_URL = 'wss://ws.derivws.com/websockets/v3';
+const REST_BASE = 'https://api.derivws.com';
+const APP_ID = '35beCbYzxF8r2ROD7Sy3d';
 
 export class DerivClient {
-  constructor(appId) {
-    if (!appId) throw new Error('Set a Deriv application ID before connecting.');
-    this.appId = String(appId);
+  constructor() {
+    this.appId = APP_ID;
+    this.token = '';
     this.socket = null;
     this.pending = new Map();
     this.nextId = 1;
-    this.authorized = false;
   }
 
-  connect() {
-    if (this.socket?.readyState === WebSocket.OPEN) return Promise.resolve();
+  async rest(path, method = 'GET') {
+    const response = await fetch(`${REST_BASE}${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${this.token}`,
+        'Deriv-App-ID': this.appId,
+        'Content-Type': 'application/json'
+      }
+    });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(body?.errors?.[0]?.message || body?.error?.message || `Deriv request failed (${response.status})`);
+    }
+    return body;
+  }
+
+  async authorize(token, requestedMode = 'demo') {
+    if (!token?.trim()) throw new Error('Enter your Deriv Personal Access Token.');
+    this.token = token.trim();
+    const result = await this.rest('/trading/v1/options/accounts');
+    const accounts = Array.isArray(result?.data) ? result.data :
+      Array.isArray(result?.data?.accounts) ? result.data.accounts :
+      Array.isArray(result?.accounts) ? result.accounts : [];
+    if (!accounts.length) throw new Error('No Deriv trading accounts were returned. Check that your token has the trade permission.');
+
+    const wanted = requestedMode === 'real' ? 'real' : 'demo';
+    const account = accounts.find(item => {
+      const type = String(item.account_type || item.type || item.landing_company_short || '').toLowerCase();
+      return wanted === 'demo' ? (type.includes('demo') || type.includes('virtual')) : (type.includes('real') || type.includes('financial'));
+    }) || (wanted === 'demo' ? accounts.find(item => item.is_virtual || item.is_demo) : null);
+    if (!account) throw new Error(`No ${wanted} account found for this token. Select a ${wanted} account or use a matching token.`);
+
+    const accountId = account.account_id || account.id || account.loginid;
+    if (!accountId) throw new Error('Deriv returned an account without an account ID.');
+    const otp = await this.rest(`/trading/v1/options/accounts/${encodeURIComponent(accountId)}/otp`, 'POST');
+    const wsUrl = otp?.data?.url;
+    if (!wsUrl) throw new Error('Deriv did not return an authenticated WebSocket URL.');
+    await this.connectSocket(wsUrl);
+    return { account_id: accountId, loginid: account.loginid || accountId, currency: account.currency || '—' };
+  }
+
+  connectSocket(url) {
     return new Promise((resolve, reject) => {
-      const socket = new WebSocket(`${WS_URL}?app_id=${encodeURIComponent(this.appId)}`);
+      const socket = new WebSocket(url);
       this.socket = socket;
-      const timeout = setTimeout(() => reject(new Error('Deriv connection timed out.')), 12000);
+      const timeout = setTimeout(() => { socket.close(); reject(new Error('Deriv WebSocket connection timed out.')); }, 15000);
       socket.onopen = () => { clearTimeout(timeout); resolve(); };
-      socket.onerror = () => { clearTimeout(timeout); reject(new Error('Could not connect to Deriv. Check your internet connection and app ID.')); };
+      socket.onerror = () => { clearTimeout(timeout); reject(new Error('Could not open the authenticated Deriv WebSocket.')); };
       socket.onmessage = event => {
         let message;
         try { message = JSON.parse(event.data); } catch { return; }
         if (message.req_id && this.pending.has(message.req_id)) {
-          const { resolve: done, reject: fail } = this.pending.get(message.req_id);
+          const pending = this.pending.get(message.req_id);
           this.pending.delete(message.req_id);
-          message.error ? fail(new Error(message.error.message || 'Deriv API error')) : done(message);
+          clearTimeout(pending.timeout);
+          message.error ? pending.reject(new Error(message.error.message || 'Deriv WebSocket error')) : pending.resolve(message);
         }
       };
       socket.onclose = () => {
-        this.authorized = false;
-        for (const { reject: fail } of this.pending.values()) fail(new Error('Deriv connection closed.'));
+        for (const pending of this.pending.values()) {
+          clearTimeout(pending.timeout);
+          pending.reject(new Error('Deriv WebSocket connection closed.'));
+        }
         this.pending.clear();
       };
     });
   }
 
   request(payload) {
-    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error('Connect to Deriv first.'));
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error('Deriv is not connected.'));
     const req_id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(req_id, { resolve, reject });
+      const timeout = setTimeout(() => { this.pending.delete(req_id); reject(new Error('Deriv did not respond in time.')); }, 12000);
+      this.pending.set(req_id, { resolve, reject, timeout });
       this.socket.send(JSON.stringify({ ...payload, req_id }));
     });
   }
 
-  async authorize(token) {
-    if (!token?.trim()) throw new Error('Enter a Deriv API token.');
-    await this.connect();
-    const result = await this.request({ authorize: token.trim() });
-    this.authorized = true;
-    return result.authorize;
-  }
-
-  async getBalance() {
-    this.requireAuth();
-    return (await this.request({ balance: 1, subscribe: 1 })).balance;
-  }
-
-  async getPortfolio() {
-    this.requireAuth();
-    return (await this.request({ portfolio: 1 })).portfolio;
-  }
-
-  async getActiveSymbols() {
-    return (await this.request({ active_symbols: 'brief', product_type: 'basic' })).active_symbols;
-  }
-
-  async getProposal({ symbol, contractType, amount, duration = 1, durationUnit = 't' }) {
-    this.requireAuth();
-    if (!symbol || !contractType || !(Number(amount) > 0)) throw new Error('A valid symbol, contract type and stake are required.');
-    return (await this.request({
-      proposal: 1, amount: Number(amount), basis: 'stake', contract_type: contractType,
-      currency: 'USD', duration: Number(duration), duration_unit: durationUnit, symbol
-    })).proposal;
-  }
-
-  async buy(proposalId, maximumPrice, confirmation) {
-    this.requireAuth();
-    if (confirmation !== 'CONFIRM LIVE ORDER') throw new Error('Live order confirmation missing.');
-    if (!proposalId || !(Number(maximumPrice) > 0)) throw new Error('Invalid proposal or maximum price.');
-    return (await this.request({ buy: proposalId, price: Number(maximumPrice) })).buy;
-  }
-
-  async sell(contractId, confirmation) {
-    this.requireAuth();
-    if (confirmation !== 'CONFIRM CLOSE') throw new Error('Close confirmation missing.');
-    return (await this.request({ sell: Number(contractId), price: 0 })).sell;
-  }
-
-  requireAuth() {
-    if (!this.authorized) throw new Error('Authorize your Deriv account first.');
-  }
+  async getBalance() { return (await this.request({ balance: 1 })).balance; }
+  async getPortfolio() { return (await this.request({ portfolio: 1 })).portfolio || { contracts: [] }; }
 
   disconnect() {
-    this.authorized = false;
+    for (const pending of this.pending.values()) { clearTimeout(pending.timeout); pending.reject(new Error('Disconnected.')); }
     this.pending.clear();
     this.socket?.close();
     this.socket = null;
+    this.token = '';
   }
 }
